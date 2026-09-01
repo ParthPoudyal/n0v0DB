@@ -17,7 +17,6 @@ type PageHeader struct {
 	FreeSpaceOffset uint16 //2 byte
 	SlotCount       uint16 // 2 bytes
 	Flags           uint32 //4 bytes
-
 }
 
 // * Total on-disk size of PageHeader, kept as a constant so offset math
@@ -38,15 +37,15 @@ func NewPageWriter(page *Page, pageID uint32) (*PageWriter, error) {
 			Flags:           9,
 		},
 	}
-
+	pw.SetHeader()
 	return pw, nil
 }
-
 func (pw *PageWriter) SetHeader() {
 	buf := bytes.NewBuffer(pw.page[0:0])
 	_ = binary.Write(buf, binary.BigEndian, pw.header)
 
 }
+
 func (pw *PageWriter) SetRecord(record []byte) (slotID uint16, err error) {
 
 	recordLen := uint16(len(record))
