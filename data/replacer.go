@@ -6,8 +6,13 @@ import (
 )
 
 type Replacer interface {
+	// find the head node to be evicted in the eviction list (frame to be evicted)
 	Victim() (FrameID, bool)
-	Pin(frameID FrameID)
+
+	// this means that the frame shall not belong to the lru list (is non evictable)
+	Pin(frameID FrameID)  
+
+	// add the frame to the evictable (lru list) 
 	Unpin(frameID FrameID)
 }
 

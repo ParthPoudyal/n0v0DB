@@ -1,139 +1,163 @@
 package data
 
 import (
-	"container/list"
+	
+	"errors"
+	"fmt"
 	"sync"
 )
 
 const FIXED_FRAME_POOL_SIZE int = 1000
 
 type BufferPoolInfra interface {
-	// check pagetable for the frame, if page found , increment pinCount for the frame
 	FetchPage(pageID PageID) (*Page, error)
-
-	// to uncheck or decrement a pinCount from a particular frame
 	UnpinPage(pageID PageID, isDirty bool) error
-
-	// Calls the diskmanager's WritePage --> persist in the disk
 	FlushPage(pageID PageID) error
-
-	// to get a frame PageID
-	NewPage() (*Page, PageID)
-}
-
-// this interface is used to managee eviction strategy for the buffer pool
-type Replacer interface {
-	// used to select and return frameID eligible for eviction 
-	Victim() (FrameID , bool) 
-
-	// Pin tells the replacer that the frame is now in use and Cannot be evicted
-	// removes frameID from candidate pool
-	Pin(frameID FrameID) 
-
-	// Unpin tells teh replacer that a frame's pincount reached 0 and can be evicted 
-	// used to add a frame to the candidate pool 
-	Unpin(frameID FrameID)
+	NewPage() (*Page, PageID, error)
 }
 
 
-
-
-
-
-type LRUreplacer struct{
-	// dictates the list of frames that can be replaced 
-	mu sync.Mutex 
-	capacity int 
-
-	// a doubly linked list (tree), with teh Least recently used Frame as the head of hte tree.
-	// Least recently used frame can directly be removed from teh head usign this datastructure. 
-	lruList *list.List   
-
-	nodeMap map[FrameID]*list.Element
-} 
-
-func NewLRUreplacer()(*LRUreplacer , error){ 
-
-	lr := &LRUreplacer{
-		capacity: FIXED_FRAME_POOL_SIZE,
-		lruList: list.New().Init(),
-		nodeMap: make(map[FrameID]*list.Element),
-	}
-	return lr, nil 
-} 
-
-func (lr *LRUreplacer)Pin(frameID FrameID){
-	lr.mu.Lock()
-	defer lr.mu.Unlock()
-
-	element , ok := lr.nodeMap[frameID] 
-	if ok {
-		lr.lruList.Remove(element) 
-	}
-	delete(lr.nodeMap, frameID)
-}
-
-func (lr *LRUreplacer) Unpin(frameID FrameID) {
-	lr.mu.Lock()
-	defer lr.mu.Unlock()
-
-	
-	if _, exists := lr.nodeMap[frameID]; exists {
-		return
-	}
-
-
-	elem := lr.lruList.PushBack(frameID)
-
-	lr.nodeMap[frameID] = elem
-}
-
-func (lr *LRUreplacer)Victim()(FrameID , bool){
-	lr.mu.Lock()
-	defer lr.mu.Unlock()
-
-	if lr.lruList.Len() == 0 {
-		return 0 , false
-	} 
-
-	headElement := lr.lruList.Front() 
-	victimframeID := headElement.Value.(FrameID) 
-
-	lr.lruList.Remove(headElement) 
-
-	delete (lr.nodeMap, victimframeID) 
-
-	return victimframeID, true
-}
 type FrameID uint32
 
 type Frame struct {
 	page     *Page
 	pageId   PageID
-	pinCount uint32 // used to mark how many processes are using the page in the frame
+	pinCount uint32
 	isDirty  bool
 }
+
 type BufferPool struct {
-	// to check for presence in the frame array
-	poolSize int
-	pageTable map[PageID]FrameID
-	// to store the frames
-	frameArray     []*Frame
-	// policy to replace the frames in the buffer pool manager
-	replacer Replacer
-	// using the disk manager interface
+	poolSize    int
+	pageTable   map[PageID]FrameID
+	frameArray  []*Frame
+	freeList    []FrameID
+	replacer    Replacer
 	diskManager DiskManagerInfra
 
 	mu sync.Mutex
 }
 
+func NewBufferPool(dm DiskManagerInfra) (*BufferPool, error) {
+	replacer, err := NewLRUreplacer()
+	if err != nil {
+		return nil, err
+	}
 
-func NewBufferPool(dm DiskManagerInfra) (*BufferPool , error){
 	bp := &BufferPool{
-		poolSize: FIXED_FRAME_POOL_SIZE,
-		diskManager : dm, 
-		frameArray: make([]*Frame,FIXED_FRAME_POOL_SIZE),
-		pageTable: make(map[PageID]FrameID),
+		poolSize:    FIXED_FRAME_POOL_SIZE,
+		diskManager: dm,
+		replacer:    replacer,
+		frameArray:  make([]*Frame, FIXED_FRAME_POOL_SIZE),
+		pageTable:   make(map[PageID]FrameID),
+		freeList:    make([]FrameID, FIXED_FRAME_POOL_SIZE),
+	}
+
+	// Pre-allocate frames and populate free list
+	for i := 0; i < FIXED_FRAME_POOL_SIZE; i++ {
+		bp.frameArray[i] = &Frame{page: &Page{}}
+		bp.freeList[i] = FrameID(i)
+	}
+
+	return bp, nil
+}
+
+func (bp *BufferPool) FetchPage(pageID PageID) (*Page, error) {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+
+	// 1. Check if page is already cached in memory
+	if frameID, ok := bp.pageTable[pageID]; ok {
+		frame := bp.frameArray[frameID]
+		frame.pinCount++
+		bp.replacer.Pin(frameID)
+		return frame.page, nil
+	}
+
+	// 2. Find an available frame slot
+	var frameID FrameID
+
+	if len(bp.freeList) > 0 {
+		// Pop frame from free list
+		frameID = bp.freeList[len(bp.freeList)-1]
+		bp.freeList = bp.freeList[:len(bp.freeList)-1]
+	} else {
+		// Buffer pool is full; acquire victim from replacer
+		var ok bool
+		frameID, ok = bp.replacer.Victim()
+		if !ok {
+			return nil, errors.New("all frames in buffer pool are pinned")
+		}
+
+		victimFrame := bp.frameArray[frameID]
+
+		// Write dirty data to disk before overwriting
+		if victimFrame.isDirty {
+			if err := bp.diskManager.WritePage(victimFrame.pageId, victimFrame.page); err != nil {
+				return nil, fmt.Errorf("failed to flush victim page %d: %w", victimFrame.pageId, err)
+			}
+			victimFrame.isDirty = false
+		}
+
+		// Remove old lookup mapping
+		delete(bp.pageTable, victimFrame.pageId)
+	}
+
+	// 3. Read page data from disk into frame buffer
+	frame := bp.frameArray[frameID]
+	if err := bp.diskManager.FetchPage(pageID, frame.page); err != nil {
+		// Restore free frame if disk fetch fails
+		bp.freeList = append(bp.freeList, frameID)
+		return nil, err
+	}
+
+	// 4. Update frame state and page table mapping
+	frame.pageId = pageID
+	frame.pinCount = 1
+	frame.isDirty = false
+
+	bp.pageTable[pageID] = frameID
+	bp.replacer.Pin(frameID)
+
+	return frame.page, nil
+}
+
+
+func (bp *BufferPool) UnpinPage(pageID PageID, isDirty bool) error{ 
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+
+
+	frameID , ok := bp.pageTable[pageID] 
+	if !ok{ 
+		return errors.New("Page not found in the buffer pool")
 	} 
-	return bp , nil  
+
+	frame:= bp.frameArray[frameID] 
+	if frame.pinCount == 0{
+		return errors.New("the frame is not currently pinned")
+	}  
+	if isDirty{
+		frame.isDirty= true
+	} 
+	frame.pinCount --  
+	if frame.pinCount == 0 { 
+		bp.replacer.Unpin(frameID)
+	}
+	return nil 
+}
+func (bp *BufferPool) FlushPage(pageID PageID) error {
+    bp.mu.Lock()
+    defer bp.mu.Unlock()
+
+    frameID, ok := bp.pageTable[pageID]
+    if !ok {
+        return errors.New("page not found in buffer pool")
+    }
+
+    frame := bp.frameArray[frameID]
+    if err := bp.diskManager.WritePage(frame.pageId, frame.page); err != nil {
+        return err
+    }
+    frame.isDirty = false
+    return nil
 }

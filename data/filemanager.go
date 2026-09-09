@@ -12,6 +12,7 @@ type DiskManagerInfra interface {
 	FetchPage(pageID PageID, page *Page) error
 	AllocatePage() (PageID, error)
 	WritePage(pageID PageID, page *Page) error
+	Sync() error
 	Close() error
 }
 
@@ -28,15 +29,14 @@ func NewDiskManager(path string) (*DiskManager, error) {
 	}
 	info, err := file.Stat()
 	if err != nil {
-		file.Close()
+		_ = file.Close()
 		return nil, err
 	}
 	initialPages := uint32(info.Size() / int64(FIXED_PAGE_SIZE))
-	dm := &DiskManager{
+	return &DiskManager{
 		file:     file,
 		numPages: initialPages,
-	}
-	return dm, nil
+	}, nil
 }
 
 func (dm *DiskManager) AllocatePage() (PageID, error) {
@@ -44,8 +44,14 @@ func (dm *DiskManager) AllocatePage() (PageID, error) {
 	defer dm.mu.Unlock()
 
 	pageID := PageID(dm.numPages)
-	dm.numPages++
+	
+	//? Physically expand the file on disk to avoid io.EOF on subsequent reads
+	offset := int64(pageID+1) * int64(FIXED_PAGE_SIZE)
+	if err := dm.file.Truncate(offset); err != nil {
+		return 0, fmt.Errorf("failed to extend file for new page: %w", err)
+	}
 
+	dm.numPages++
 	return pageID, nil
 }
 
@@ -74,17 +80,29 @@ func (dm *DiskManager) WritePage(pageID PageID, page *Page) error {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
 
-	offset := int64(pageID) * int64(FIXED_PAGE_SIZE)
-
-	_, err := dm.file.WriteAt(page[:], offset)
-	if err != nil {
-		return err
+	if uint32(pageID) >= dm.numPages {
+		return fmt.Errorf("cannot write pageID %d: out of allocated bounds", pageID)
 	}
-	return nil
+
+	offset := int64(pageID) * int64(FIXED_PAGE_SIZE)
+	_, err := dm.file.WriteAt(page[:], offset)
+	return err
+}
+
+// Sync forces physical disk write-through for crash safety
+func (dm *DiskManager) Sync() error {
+	dm.mu.Lock()
+	defer dm.mu.Unlock()
+	return dm.file.Sync()
 }
 
 func (dm *DiskManager) Close() error {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
+	
+	if err := dm.file.Sync(); err != nil {
+		_ = dm.file.Close()
+		return err
+	}
 	return dm.file.Close()
 }
