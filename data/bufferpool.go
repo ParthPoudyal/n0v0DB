@@ -12,7 +12,6 @@ type BufferPoolInfra interface {
 	FetchPage(pageID PageID) (*Page, error)
 	UnpinPage(pageID PageID, isDirty bool) error
 	FlushPage(pageID PageID) error
-	DeletePage(pageID PageID) error
 	NewPage() (*Page, PageID, error)
 }
 
@@ -182,37 +181,38 @@ func (bp *BufferPool) NewPage() (*Page, PageID, error) {
 	if len(bp.freeList) > 0 {
 		frameID = bp.freeList[len(bp.freeList)-1]
 		bp.freeList = bp.freeList[:len(bp.freeList)-1]
-	}else{
-		
-		frameID , ok := bp.replacer.Victim()
-		if !ok { 
-			return nil , 0 , errors.New("All frames in the buffer pool are pinned")
+	} else {
+
+		frameID, ok := bp.replacer.Victim()
+		if !ok {
+			return nil, 0, errors.New("All frames in the buffer pool are pinned")
 		}
 
 		victimFrame := bp.frameArray[frameID]
-		if victimFrame.isDirty{
+		if victimFrame.isDirty {
 			err := bp.flushFrameLocked(victimFrame)
-			if err != nil { 
-				return nil , 0 , err
+			if err != nil {
+				return nil, 0, err
 			}
 			delete(bp.pageTable, victimFrame.pageId)
 		}
 	}
-	pageID , err := bp.diskManager.AllocatePage()
-	if err != nil{ 
+	pageID, err := bp.diskManager.AllocatePage()
+	if err != nil {
 		bp.freeList = append(bp.freeList, frameID)
-		return nil, 0 , err
+		return nil, 0, err
 	}
 
 	frame := bp.frameArray[frameID]
-	frame = &Frame{
-		page : &Page{}, 
-		pageId: pageID,
-		pinCount: 1,
-		isDirty: true ,
-	}
-	 bp.pageTable[pageID] = frameID
+	frame.page = &Page{}
+	frame.pageId = pageID
+	frame.pinCount = 1
+	frame.isDirty = true
+
+
+	bp.pageTable[pageID] = frameID
 	bp.replacer.Pin(frameID)
 
-	return frame.page, pageID, nil 
+	return frame.page, pageID, nil
 }
+
