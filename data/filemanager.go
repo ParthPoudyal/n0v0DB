@@ -45,7 +45,9 @@ func (dm *DiskManager) AllocatePage() (PageID, error) {
 
 	pageID := PageID(dm.numPages)
 	
-	//? Physically expand the file on disk to avoid io.EOF on subsequent reads
+	//* to note the file is not of definite size, and the size of the file expands as number of pages increases
+	//* if someone were to call FetchPage() and read the page from the last page, before it is even allocated, it would be a problem
+	//* Truncate page consumes given offset size within the file to create a space for a new page to be placed. 
 	offset := int64(pageID+1) * int64(FIXED_PAGE_SIZE)
 	if err := dm.file.Truncate(offset); err != nil {
 		return 0, fmt.Errorf("failed to extend file for new page: %w", err)

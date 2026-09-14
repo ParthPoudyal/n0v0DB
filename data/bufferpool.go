@@ -1,7 +1,6 @@
 package data
 
 import (
-	
 	"errors"
 	"fmt"
 	"sync"
@@ -13,9 +12,9 @@ type BufferPoolInfra interface {
 	FetchPage(pageID PageID) (*Page, error)
 	UnpinPage(pageID PageID, isDirty bool) error
 	FlushPage(pageID PageID) error
+	DeletePage(pageID PageID) error
 	NewPage() (*Page, PageID, error)
 }
-
 
 type FrameID uint32
 
@@ -59,6 +58,17 @@ func NewBufferPool(dm DiskManagerInfra) (*BufferPool, error) {
 	}
 
 	return bp, nil
+}
+
+func (bp *BufferPool) flushFrameLocked(frame *Frame) error {
+	if !frame.isDirty {
+		return nil
+	}
+	if err := bp.diskManager.WritePage(frame.pageId, frame.page); err != nil {
+		return fmt.Errorf("failed to flush page %d: %w", frame.pageId, err)
+	}
+	frame.isDirty = false
+	return nil
 }
 
 func (bp *BufferPool) FetchPage(pageID PageID) (*Page, error) {
@@ -121,43 +131,88 @@ func (bp *BufferPool) FetchPage(pageID PageID) (*Page, error) {
 	return frame.page, nil
 }
 
-
-func (bp *BufferPool) UnpinPage(pageID PageID, isDirty bool) error{ 
+func (bp *BufferPool) UnpinPage(pageID PageID, isDirty bool) error {
 	bp.mu.Lock()
 	defer bp.mu.Unlock()
 
-
-	frameID , ok := bp.pageTable[pageID] 
-	if !ok{ 
+	frameID, ok := bp.pageTable[pageID]
+	if !ok {
 		return errors.New("Page not found in the buffer pool")
-	} 
+	}
 
-	frame:= bp.frameArray[frameID] 
-	if frame.pinCount == 0{
+	frame := bp.frameArray[frameID]
+	if frame.pinCount == 0 {
 		return errors.New("the frame is not currently pinned")
-	}  
-	if isDirty{
-		frame.isDirty= true
-	} 
-	frame.pinCount --  
-	if frame.pinCount == 0 { 
+	}
+	if isDirty {
+		frame.isDirty = true
+	}
+	frame.pinCount--
+	if frame.pinCount == 0 {
 		bp.replacer.Unpin(frameID)
 	}
-	return nil 
+	return nil
 }
 func (bp *BufferPool) FlushPage(pageID PageID) error {
-    bp.mu.Lock()
-    defer bp.mu.Unlock()
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
 
-    frameID, ok := bp.pageTable[pageID]
-    if !ok {
-        return errors.New("page not found in buffer pool")
-    }
+	frameID, ok := bp.pageTable[pageID]
+	if !ok {
+		return errors.New("page not found in buffer pool")
+	}
 
-    frame := bp.frameArray[frameID]
-    if err := bp.diskManager.WritePage(frame.pageId, frame.page); err != nil {
-        return err
-    }
-    frame.isDirty = false
-    return nil
+	frame := bp.frameArray[frameID]
+	if err := bp.diskManager.WritePage(frame.pageId, frame.page); err != nil {
+		return err
+	}
+	frame.isDirty = false
+	return nil
+}
+
+func (bp *BufferPool) NewPage() (*Page, PageID, error) {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+
+	// * Find a avalable frame slot
+	// * Prefer a free frame, else replace
+
+	var frameID FrameID
+
+	if len(bp.freeList) > 0 {
+		frameID = bp.freeList[len(bp.freeList)-1]
+		bp.freeList = bp.freeList[:len(bp.freeList)-1]
+	}else{
+		
+		frameID , ok := bp.replacer.Victim()
+		if !ok { 
+			return nil , 0 , errors.New("All frames in the buffer pool are pinned")
+		}
+
+		victimFrame := bp.frameArray[frameID]
+		if victimFrame.isDirty{
+			err := bp.flushFrameLocked(victimFrame)
+			if err != nil { 
+				return nil , 0 , err
+			}
+			delete(bp.pageTable, victimFrame.pageId)
+		}
+	}
+	pageID , err := bp.diskManager.AllocatePage()
+	if err != nil{ 
+		bp.freeList = append(bp.freeList, frameID)
+		return nil, 0 , err
+	}
+
+	frame := bp.frameArray[frameID]
+	frame = &Frame{
+		page : &Page{}, 
+		pageId: pageID,
+		pinCount: 1,
+		isDirty: true ,
+	}
+	 bp.pageTable[pageID] = frameID
+	bp.replacer.Pin(frameID)
+
+	return frame.page, pageID, nil 
 }
