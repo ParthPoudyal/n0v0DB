@@ -1,4 +1,4 @@
-package data
+package storage
 
 import (
 	"errors"
@@ -18,8 +18,9 @@ type BufferPoolInfra interface {
 type FrameID uint32
 
 type Frame struct {
-	page     *Page
-	pageId   PageID
+	page   *Page
+	pageId PageID
+
 	pinCount uint32
 	isDirty  bool
 }
@@ -209,10 +210,8 @@ func (bp *BufferPool) NewPage() (*Page, PageID, error) {
 	frame.pinCount = 1
 	frame.isDirty = true
 
-
 	bp.pageTable[pageID] = frameID
 	bp.replacer.Pin(frameID)
 
 	return frame.page, pageID, nil
 }
-
